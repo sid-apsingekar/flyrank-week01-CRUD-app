@@ -6,9 +6,15 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from supabase import create_client,Client
 
 load_dotenv()
 DATABASE_URL = os.environ["DATABASE_URL"]
+SUPABASE_URL = os.environ['SUPABASE_URL']
+SUPABASE_KEY = os.environ['SUPABASE_KEY']
+
+supabase: Client = create_client(SUPABASE_URL,SUPABASE_KEY)
+print(f'Server running and connected to supabase at {SUPABASE_URL}')
 
 def get_connection():
     return psycopg.connect(DATABASE_URL)
