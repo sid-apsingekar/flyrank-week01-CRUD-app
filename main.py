@@ -4,9 +4,10 @@ import os
 from typing import Any
 import psycopg
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from supabase import Client, create_client
 
@@ -229,21 +230,25 @@ def login(payload: AuthRequest):
     }
 
 
-def _extract_bearer_token(authorization: str | None) -> str | None:
-    """Extract token from an 'Authorization: Bearer <token>' header."""
-    if not authorization:
-        return None
-    parts = authorization.split()
-    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
-        return None
-    return parts[1].strip()
+security = HTTPBearer(
+    bearerFormat="JWT",
+    description="Enter your Supabase access_token (JWT) from POST /auth/login",
+    auto_error=False,
+)
 
 
-def get_current_user(authorization: str | None = Header(default=None)) -> AuthContext:
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+) -> AuthContext:
     """Reusable auth guard dependency that verifies the Bearer JWT with Supabase."""
-    token = _extract_bearer_token(authorization)
-    if not token:
+    if (
+        credentials is None
+        or credentials.scheme.lower() != "bearer"
+        or not credentials.credentials.strip()
+    ):
         raise ApiError(401, "Access token required")
+
+    token = credentials.credentials.strip()
 
     try:
         user_response = supabase.auth.get_user(token)
