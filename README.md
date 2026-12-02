@@ -1,79 +1,116 @@
-# First CRUD API
+# Task & Auth API
 
-A FastAPI task API backed by PostgreSQL running in Docker. The app provides full CRUD for tasks, a health check, and live Swagger UI documentation.
+A FastAPI task CRUD API backed by PostgreSQL in Docker, extended with **Supabase Auth** (sign up, log in, log out, JWT verification, protected routes) and interactive **Swagger UI** Bearer authentication.
 
 ## Install and run
 
+### Option A: Docker Compose (Tasks + Auth)
+
 **Requirements:** Docker Desktop (or a compatible container runtime).
 
-1. Copy the example environment file:
+1. Copy the example environment file and fill in your Supabase keys:
+   ```bash
+   cp .env.example .env
+   ```
+2. Start the full stack:
+   ```bash
+   docker compose up
+   ```
+3. Open Swagger UI at `http://localhost:8000/docs`.
+
+### Option B: Local Python (standalone)
+
 ```bash
+python -m venv .venv
+# Windows PowerShell:
+.\.venv\Scripts\Activate.ps1
+# macOS / Linux:
+# source .venv/bin/activate
+
+pip install -r requirements.txt
 cp .env.example .env
 ```
-2. Start the full stack:
-```bash
-docker compose up
-```
-3. Open the API docs at `http://localhost:8000/docs`.
 
-The database starts in Docker, the tasks table is created automatically, and the app is ready for requests.
-
-## Endpoints
-
-| Method | Path | Description | Success | Errors |
-| --- | --- | --- | --- | --- |
-| GET | / | API info | 200 | — |
-| GET | /health | Health check | 200 | — |
-| GET | /tasks | List all tasks | 200 | — |
-| GET | /tasks/{task_id} | Get a task by ID | 200 | 404 |
-| POST | /tasks | Create a new task | 201 | 400 |
-| PUT | /tasks/{task_id} | Update a task | 200 | 400, 404 |
-| DELETE | /tasks/{task_id} | Delete a task | 204 | 404 |
-
-## Example request
+Start the API with a single command:
 
 ```bash
-curl -i http://localhost:8000/tasks
+uvicorn main:app --reload
 ```
 
-```http
-HTTP/1.1 200 OK
-date: Mon, 10 Aug 2026 06:52:37 GMT
-server: uvicorn
-content-length: 191
-content-type: application/json
+## Environment variables
 
-[{"id":1,"title":"Buy milk","done":false},{"id":2,"title":"Walk the dog","done":false},{"id":3,"title":"Finish assignment","done":false},{"id":5,"title":"Persistence test task","done":false}]
+Configure `.env` (git-ignored; never commit real keys) using `.env.example`:
+
+```env
+DATABASE_URL=postgresql://postgres:your_password@db:5432/tasks
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_KEY=your_anon_key
+PORT=8000
 ```
 
-## Database
+- **Supabase setup:** Create a free project at [supabase.com](https://supabase.com), copy the base **Project URL** (without `/rest/v1/`) and **anon public key** from **Project Settings → API** (never use `service_role`). For local testing, turn **Confirm email** off under **Authentication → Sign In / Providers → Email**.
 
-- **Why PostgreSQL in Docker:** Postgres is a production-grade relational database, unlike SQLite or in-memory storage. Running it in Docker avoids manual installation, keeps the environment consistent, and lets the app use a real database service.
-- **Connection string:** the app reads `DATABASE_URL` from `.env` or from the container environment. `.env` is gitignored, and `.env.example` shows the required key.
-- **Why the `db` service name matters:** inside Docker Compose, the API container connects to the database using the service name `db`, not `localhost`. `localhost` would point to the app container itself, so `db` is the correct host inside the Docker network.
+## API Reference
 
-## Database screenshot
+| Method | Path | Purpose | Auth Required | Success | Errors |
+| --- | --- | --- | --- | --- | --- |
+| `GET` | `/` | API info | No | `200` | — |
+| `GET` | `/health` | Health check | No | `200` | — |
+| `GET` | `/tasks` | List all tasks | No | `200` | — |
+| `GET` | `/tasks/{task_id}` | Get a task by ID | No | `200` | `404` |
+| `POST` | `/tasks` | Create a new task | No | `201` | `400` |
+| `PUT` | `/tasks/{task_id}` | Update a task | No | `200` | `400`, `404` |
+| `DELETE` | `/tasks/{task_id}` | Delete a task | No | `204` | `404` |
+| `POST` | `/auth/signup` | Create a new user account | No | `201` | `400` |
+| `POST` | `/auth/login` | Authenticate & return JWT tokens | No | `200` | `400`, `401` |
+| `POST` | `/auth/logout` | End the user's session | `Authorization: Bearer <token>` | `204` | `401` |
+| `GET` | `/public/info` | Read public information | No | `200` | — |
+| `GET` | `/protected/profile` | Read authenticated user metadata (`id`, `email`, `created_at`) | `Authorization: Bearer <token>` | `200` | `401` |
+| `GET` | `/protected/dashboard` | Protected dashboard (reuses auth guard) | `Authorization: Bearer <token>` | `200` | `401` |
+
+## Verify Auth Flow (`curl`)
+
+```bash
+# 1. Public route -> 200
+curl -i http://localhost:8000/public/info
+
+# 2. Protected route without token -> 401
+curl -i http://localhost:8000/protected/profile
+
+# 3. Sign up -> 201
+curl -i -X POST http://localhost:8000/auth/signup \
+  -H "Content-Type: application/json" \
+  -d '{"email":"test@example.com","password":"password123"}'
+
+# 4. Log in -> 200 (copy access_token)
+curl -i -X POST http://localhost:8000/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"test@example.com","password":"password123"}'
+
+# 5. Access protected route -> 200
+curl -i http://localhost:8000/protected/profile \
+  -H "Authorization: Bearer <ACCESS_TOKEN>"
+
+# 6. Log out -> 204
+curl -i -X POST http://localhost:8000/auth/logout \
+  -H "Authorization: Bearer <ACCESS_TOKEN>"
+```
+
+## Swagger UI
+
+Click **Authorize** in `/docs`, paste the `access_token` from `POST /auth/login`, and test protected endpoints directly from the browser.
+
+![Swagger UI with Bearer Auth](images/swagger-ui-auth.png)
+
+## Run tests
+
+```bash
+pytest -v
+```
+
+## Database (PostgreSQL in Docker)
+
+- **Why PostgreSQL in Docker:** Postgres is a production-grade relational database, unlike SQLite or in-memory storage. Running it in Docker avoids manual installation and keeps the environment consistent.
+- **Why the `db` service name matters:** inside Docker Compose, the API container connects to Postgres using the service name `db`, not `localhost`.
 
 ![Postgres tasks table](images/pg-table-screenshot.svg)
-
-## Example SQL query
-
-```sql
-SELECT * FROM tasks ORDER BY id DESC LIMIT 5;
-```
-
-Result:
-
-```
- id |         title         | done 
-----+-----------------------+------
-  5 | Persistence test task | f
-  3 | Finish assignment     | f
-  2 | Walk the dog          | f
-  1 | Buy milk              | f
-(4 rows)
-```
-
-## Persistence proof
-
-Created a task, brought the stack down with `docker compose down`, then started it again with `docker compose up`. The task still existed in Postgres after the restart, proving persistent storage.
