@@ -4,20 +4,57 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import time
+from typing import Literal
 from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
+from pydantic import BaseModel, Field, ValidationError, field_validator
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CACHE_DIR = BASE_DIR / "cache"
 DETAIL_CACHE_DIR = CACHE_DIR / "books"
+OUTPUT_DIR = BASE_DIR / "output"
+BOOKS_OUTPUT_PATH = OUTPUT_DIR / "books.json"
+ERRORS_OUTPUT_PATH = OUTPUT_DIR / "errors.json"
+
 CATALOGUE_START_URL = "https://books.toscrape.com/catalogue/page-1.html"
 USER_AGENT = "FlyRankInternship-A9/1.0 (+https://github.com/sid-apsingekar/flyrank-week01-CRUD-app)"
 REQUEST_TIMEOUT_SECONDS = 10
 REQUEST_DELAY_SECONDS = 0.5
 MAX_CATALOGUE_PAGES = 3
 RATING_CLASSES = {"One", "Two", "Three", "Four", "Five"}
+PRICE_RE = re.compile(r"£\s*([0-9]+(?:\.[0-9]{1,2})?)")
+
+
+class BookRecord(BaseModel):
+    """Validated schema for each normalized book record."""
+
+    title: str = Field(min_length=1)
+    product_url: str
+    price_text: str = Field(min_length=1)
+    price_gbp: float = Field(ge=0)
+    availability_text: str = Field(min_length=1)
+    rating_text: Literal["One", "Two", "Three", "Four", "Five"]
+    description: str | None = None
+    source_page: str
+    fetched_at: str = Field(min_length=1)
+
+    @field_validator("product_url", "source_page")
+    @classmethod
+    def must_be_https_url(cls, value: str) -> str:
+        if not value.startswith("https://"):
+            raise ValueError("URL must start with https://")
+        return value
+
+
+def parse_price_gbp(price_text: str) -> float | None:
+    """Normalize a raw GBP price string like '£51.77' into a float."""
+    match = PRICE_RE.search(price_text)
+    if not match:
+        return None
+    return float(match.group(1))
 
 
 def fetch_with_cache(
@@ -65,7 +102,12 @@ def _detail_cache_path(book_url: str) -> Path:
     return DETAIL_CACHE_DIR / f"{slug}-{digest}.html"
 
 
-def discover_books(start_url: str, max_pages: int = MAX_CATALOGUE_PAGES) -> tuple[int, int, list[tuple[str, str]]]:
+def discover_books(
+    start_url: str,
+    max_pages: int = MAX_CATALOGUE_PAGES,
+    *,
+    session: requests.Session | None = None,
+) -> tuple[int, int, list[tuple[str, str]]]:
     """Crawl up to max_pages catalogue pages and return (pages_count, discovered_count, unique_book_entries)."""
     current_url: str | None = start_url
     pages_visited = 0
@@ -76,7 +118,12 @@ def discover_books(start_url: str, max_pages: int = MAX_CATALOGUE_PAGES) -> tupl
     while current_url and pages_visited < max_pages:
         pages_visited += 1
         cache_file = CACHE_DIR / f"catalogue-page-{pages_visited}.html"
-        html, _, _ = fetch_with_cache(current_url, cache_file, respect_delay=(pages_visited > 1))
+        html, _, _ = fetch_with_cache(
+            current_url,
+            cache_file,
+            session=session,
+            respect_delay=(pages_visited > 1),
+        )
 
         soup = BeautifulSoup(html, "html.parser")
         for link in soup.select("article.product_pod h3 a"):
@@ -96,7 +143,7 @@ def discover_books(start_url: str, max_pages: int = MAX_CATALOGUE_PAGES) -> tupl
 
 
 def extract_book_record(html: str, product_url: str, source_page: str, fetched_at: str) -> dict:
-    """Extract the eight raw book fields scoped strictly to the product_page container."""
+    """Extract raw book fields scoped strictly to the product_page container."""
     soup = BeautifulSoup(html, "html.parser")
     product_area = soup.select_one("article.product_page")
     if product_area is None:
@@ -133,13 +180,42 @@ def extract_book_record(html: str, product_url: str, source_page: str, fetched_a
     }
 
 
+def normalize_and_validate(raw_record: dict) -> BookRecord:
+    """Normalize raw fields and validate against the BookRecord Pydantic schema."""
+    price_gbp = parse_price_gbp(raw_record.get("price_text", ""))
+    candidate = {
+        **raw_record,
+        "price_gbp": price_gbp,
+    }
+    return BookRecord.model_validate(candidate)
+
+
+def save_validated_books(records: list[BookRecord], output_path: Path = BOOKS_OUTPUT_PATH) -> int:
+    """Write validated records idempotently keyed by canonical product_url."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    by_url: dict[str, dict] = {}
+    for record in records:
+        by_url[record.product_url] = record.model_dump()
+    ordered = list(by_url.values())
+    output_path.write_text(json.dumps(ordered, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return len(ordered)
+
+
+def save_errors(errors: list[dict], errors_path: Path = ERRORS_OUTPUT_PATH) -> None:
+    """Write invalid records and validation failure reasons to errors.json."""
+    errors_path.parent.mkdir(parents=True, exist_ok=True)
+    errors_path.write_text(json.dumps(errors, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def main() -> None:
     with requests.Session() as session:
         session.headers.update({"User-Agent": USER_AGENT})
-        pages, discovered, unique_books = discover_books(CATALOGUE_START_URL)
+        pages, discovered, unique_books = discover_books(CATALOGUE_START_URL, session=session)
         print(f"catalogue_pages={pages} discovered={discovered} unique_urls={len(unique_books)}")
 
-        raw_records: list[dict] = []
+        valid_records: list[BookRecord] = []
+        invalid_records: list[dict] = []
+
         for book_url, source_page in unique_books:
             html, _, fetched_at = fetch_with_cache(
                 book_url,
@@ -147,12 +223,19 @@ def main() -> None:
                 session=session,
                 quiet=True,
             )
-            record = extract_book_record(html, book_url, source_page, fetched_at)
-            raw_records.append(record)
+            raw = extract_book_record(html, book_url, source_page, fetched_at)
+            try:
+                valid_records.append(normalize_and_validate(raw))
+            except ValidationError as exc:
+                invalid_records.append({
+                    "product_url": book_url,
+                    "reason": str(exc),
+                    "raw": raw,
+                })
 
-    if raw_records:
-        print(json.dumps(raw_records[0], indent=2, ensure_ascii=False))
-    print(f"detail_pages={len(raw_records)}")
+    stored_count = save_validated_books(valid_records)
+    save_errors(invalid_records)
+    print(f"valid_records={stored_count} invalid_records={len(invalid_records)}")
 
 
 if __name__ == "__main__":
