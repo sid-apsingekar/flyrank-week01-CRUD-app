@@ -1,8 +1,10 @@
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import os
+from typing import Any
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -26,6 +28,14 @@ class ApiError(Exception):
     def __init__(self, status_code: int, message: str):
         self.status_code = status_code
         self.message = message
+
+
+@dataclass
+class AuthContext:
+    """Verified user and bearer token injected by the auth dependency."""
+
+    user: Any
+    token: str
 
 
 def get_connection():
@@ -229,13 +239,8 @@ def _extract_bearer_token(authorization: str | None) -> str | None:
     return parts[1].strip()
 
 
-@app.get("/public/info", summary="Public Info", description="Public endpoint accessible without authentication.", tags=["Public"])
-def public_info():
-    return {"message": "Welcome stranger! This info is public."}
-
-
-@app.get("/protected/profile", summary="Protected Profile", description="Verify Bearer token with Supabase Auth and return user metadata.", tags=["Protected"])
-def protected_profile(authorization: str | None = Header(default=None)):
+def get_current_user(authorization: str | None = Header(default=None)) -> AuthContext:
+    """Reusable auth guard dependency that verifies the Bearer JWT with Supabase."""
     token = _extract_bearer_token(authorization)
     if not token:
         raise ApiError(401, "Access token required")
@@ -248,7 +253,26 @@ def protected_profile(authorization: str | None = Header(default=None)):
     if user_response is None or user_response.user is None:
         raise ApiError(401, "Invalid or expired token")
 
-    user = user_response.user
+    return AuthContext(user=user_response.user, token=token)
+
+
+@app.post("/auth/logout", status_code=204, summary="Log Out", description="End the authenticated user's session with Supabase Auth.", tags=["Auth"])
+def logout(auth: AuthContext = Depends(get_current_user)):
+    try:
+        supabase.auth.admin.sign_out(auth.token)
+    except Exception:
+        raise ApiError(401, "Invalid or expired token")
+    return Response(status_code=204)
+
+
+@app.get("/public/info", summary="Public Info", description="Public endpoint accessible without authentication.", tags=["Public"])
+def public_info():
+    return {"message": "Welcome stranger! This info is public."}
+
+
+@app.get("/protected/profile", summary="Protected Profile", description="Verify Bearer token with Supabase Auth and return user metadata.", tags=["Protected"])
+def protected_profile(auth: AuthContext = Depends(get_current_user)):
+    user = auth.user
     created_at = (
         user.created_at.isoformat()
         if hasattr(user.created_at, "isoformat")
@@ -258,4 +282,12 @@ def protected_profile(authorization: str | None = Header(default=None)):
         "id": user.id,
         "email": user.email,
         "created_at": created_at,
+    }
+
+
+@app.get("/protected/dashboard", summary="Protected Dashboard", description="Second protected endpoint demonstrating reuse of the auth guard dependency.", tags=["Protected"])
+def protected_dashboard(auth: AuthContext = Depends(get_current_user)):
+    return {
+        "message": f"Welcome to your dashboard, {auth.user.email}!",
+        "user_id": auth.user.id,
     }
