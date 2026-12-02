@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 import os
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -217,3 +217,26 @@ def login(payload: AuthRequest):
         "refresh_token": result.session.refresh_token,
         "token_type": "bearer",
     }
+
+
+def _extract_bearer_token(authorization: str | None) -> str | None:
+    """Extract token from an 'Authorization: Bearer <token>' header."""
+    if not authorization:
+        return None
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        return None
+    return parts[1].strip()
+
+
+@app.get("/public/info", summary="Public Info", description="Public endpoint accessible without authentication.", tags=["Public"])
+def public_info():
+    return {"message": "Welcome stranger! This info is public."}
+
+
+@app.get("/protected/profile", summary="Protected Profile", description="Protected endpoint requiring a Bearer access token.", tags=["Protected"])
+def protected_profile(authorization: str | None = Header(default=None)):
+    token = _extract_bearer_token(authorization)
+    if not token:
+        raise ApiError(401, "Access token required")
+    return {"message": "Token presented", "token_preview": f"{token[:8]}..."}
