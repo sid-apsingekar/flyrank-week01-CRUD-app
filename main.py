@@ -234,9 +234,28 @@ def public_info():
     return {"message": "Welcome stranger! This info is public."}
 
 
-@app.get("/protected/profile", summary="Protected Profile", description="Protected endpoint requiring a Bearer access token.", tags=["Protected"])
+@app.get("/protected/profile", summary="Protected Profile", description="Verify Bearer token with Supabase Auth and return user metadata.", tags=["Protected"])
 def protected_profile(authorization: str | None = Header(default=None)):
     token = _extract_bearer_token(authorization)
     if not token:
         raise ApiError(401, "Access token required")
-    return {"message": "Token presented", "token_preview": f"{token[:8]}..."}
+
+    try:
+        user_response = supabase.auth.get_user(token)
+    except Exception:
+        raise ApiError(401, "Invalid or expired token")
+
+    if user_response is None or user_response.user is None:
+        raise ApiError(401, "Invalid or expired token")
+
+    user = user_response.user
+    created_at = (
+        user.created_at.isoformat()
+        if hasattr(user.created_at, "isoformat")
+        else user.created_at
+    )
+    return {
+        "id": user.id,
+        "email": user.email,
+        "created_at": created_at,
+    }
