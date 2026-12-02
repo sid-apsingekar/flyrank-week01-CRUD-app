@@ -1,5 +1,6 @@
 """Polite scraping pipeline for Books to Scrape (first 3 catalogue pages)."""
 
+import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -18,14 +19,20 @@ DETAIL_CACHE_DIR = CACHE_DIR / "books"
 OUTPUT_DIR = BASE_DIR / "output"
 BOOKS_OUTPUT_PATH = OUTPUT_DIR / "books.json"
 ERRORS_OUTPUT_PATH = OUTPUT_DIR / "errors.json"
+RUN_REPORT_PATH = OUTPUT_DIR / "run-report.json"
 
 CATALOGUE_START_URL = "https://books.toscrape.com/catalogue/page-1.html"
 USER_AGENT = "FlyRankInternship-A9/1.0 (+https://github.com/sid-apsingekar/flyrank-week01-CRUD-app)"
 REQUEST_TIMEOUT_SECONDS = 10
 REQUEST_DELAY_SECONDS = 0.5
+RETRY_WAIT_SECONDS = 1.0
 MAX_CATALOGUE_PAGES = 3
 RATING_CLASSES = {"One", "Two", "Three", "Four", "Five"}
 PRICE_RE = re.compile(r"£\s*([0-9]+(?:\.[0-9]{1,2})?)")
+
+
+class FetchError(RuntimeError):
+    """Raised when fetching a page fails permanently."""
 
 
 class BookRecord(BaseModel):
@@ -57,6 +64,38 @@ def parse_price_gbp(price_text: str) -> float | None:
     return float(match.group(1))
 
 
+def _request_with_single_retry(url: str, session: requests.Session | None) -> requests.Response:
+    """Fetch URL with polite headers/timeout, retrying once on timeout/network/5xx only."""
+    http = session or requests
+    for attempt in range(2):
+        try:
+            response = http.get(
+                url,
+                headers={"User-Agent": USER_AGENT},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt == 0:
+                time.sleep(RETRY_WAIT_SECONDS)
+                continue
+            raise FetchError(f"Network error for {url}: {exc}") from exc
+
+        if response.status_code == 200:
+            return response
+
+        # Do not retry 403, 404, or other 4xx responses.
+        if response.status_code in (403, 404) or 400 <= response.status_code < 500:
+            raise FetchError(f"HTTP {response.status_code} for {url} (not retried)")
+
+        if response.status_code >= 500 and attempt == 0:
+            time.sleep(RETRY_WAIT_SECONDS)
+            continue
+
+        raise FetchError(f"HTTP {response.status_code} for {url}")
+
+    raise FetchError(f"Failed to fetch {url}")
+
+
 def fetch_with_cache(
     url: str,
     cache_path: Path,
@@ -77,15 +116,7 @@ def fetch_with_cache(
     if respect_delay:
         time.sleep(REQUEST_DELAY_SECONDS)
 
-    http = session or requests
-    response = http.get(
-        url,
-        headers={"User-Agent": USER_AGENT},
-        timeout=REQUEST_TIMEOUT_SECONDS,
-    )
-    if response.status_code != 200:
-        raise RuntimeError(f"Unexpected HTTP {response.status_code} for {url}")
-
+    response = _request_with_single_retry(url, session)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_bytes(response.content)
     fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -107,23 +138,29 @@ def discover_books(
     max_pages: int = MAX_CATALOGUE_PAGES,
     *,
     session: requests.Session | None = None,
-) -> tuple[int, int, list[tuple[str, str]]]:
-    """Crawl up to max_pages catalogue pages and return (pages_count, discovered_count, unique_book_entries)."""
+) -> tuple[int, int, list[tuple[str, str]], int, int]:
+    """Crawl up to max_pages catalogue pages and return discovery data + fetch/cache counts."""
     current_url: str | None = start_url
     pages_visited = 0
     discovered_count = 0
+    pages_fetched = 0
+    cache_hits = 0
     seen_urls: set[str] = set()
     unique_books: list[tuple[str, str]] = []
 
     while current_url and pages_visited < max_pages:
         pages_visited += 1
         cache_file = CACHE_DIR / f"catalogue-page-{pages_visited}.html"
-        html, _, _ = fetch_with_cache(
+        html, source, _ = fetch_with_cache(
             current_url,
             cache_file,
             session=session,
             respect_delay=(pages_visited > 1),
         )
+        if source == "network":
+            pages_fetched += 1
+        else:
+            cache_hits += 1
 
         soup = BeautifulSoup(html, "html.parser")
         for link in soup.select("article.product_pod h3 a"):
@@ -139,7 +176,7 @@ def discover_books(
         next_link = soup.select_one("li.next a")
         current_url = urljoin(current_url, next_link["href"]) if next_link and next_link.get("href") else None
 
-    return pages_visited, discovered_count, unique_books
+    return pages_visited, discovered_count, unique_books, pages_fetched, cache_hits
 
 
 def extract_book_record(html: str, product_url: str, source_page: str, fetched_at: str) -> dict:
@@ -190,52 +227,108 @@ def normalize_and_validate(raw_record: dict) -> BookRecord:
     return BookRecord.model_validate(candidate)
 
 
+def save_json(data: object, output_path: Path) -> None:
+    """Write JSON cleanly as UTF-8."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def save_validated_books(records: list[BookRecord], output_path: Path = BOOKS_OUTPUT_PATH) -> int:
     """Write validated records idempotently keyed by canonical product_url."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     by_url: dict[str, dict] = {}
     for record in records:
         by_url[record.product_url] = record.model_dump()
     ordered = list(by_url.values())
-    output_path.write_text(json.dumps(ordered, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    save_json(ordered, output_path)
     return len(ordered)
 
 
-def save_errors(errors: list[dict], errors_path: Path = ERRORS_OUTPUT_PATH) -> None:
-    """Write invalid records and validation failure reasons to errors.json."""
-    errors_path.parent.mkdir(parents=True, exist_ok=True)
-    errors_path.write_text(json.dumps(errors, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+def run_pipeline(extra_urls: list[str] | None = None) -> dict:
+    """Execute the full polite scraping pipeline and write books, errors, and run report."""
+    started_at = datetime.now(timezone.utc)
+    start_perf = time.perf_counter()
 
+    valid_records: list[BookRecord] = []
+    errors: list[dict] = []
+    failed_pages = 0
 
-def main() -> None:
     with requests.Session() as session:
         session.headers.update({"User-Agent": USER_AGENT})
-        pages, discovered, unique_books = discover_books(CATALOGUE_START_URL, session=session)
+        pages, discovered, unique_books, pages_fetched, cache_hits = discover_books(
+            CATALOGUE_START_URL,
+            session=session,
+        )
         print(f"catalogue_pages={pages} discovered={discovered} unique_urls={len(unique_books)}")
 
-        valid_records: list[BookRecord] = []
-        invalid_records: list[dict] = []
+        targets = list(unique_books)
+        for fake_url in extra_urls or []:
+            targets.append((fake_url, CATALOGUE_START_URL))
 
-        for book_url, source_page in unique_books:
-            html, _, fetched_at = fetch_with_cache(
-                book_url,
-                _detail_cache_path(book_url),
-                session=session,
-                quiet=True,
-            )
-            raw = extract_book_record(html, book_url, source_page, fetched_at)
+        for book_url, source_page in targets:
             try:
-                valid_records.append(normalize_and_validate(raw))
-            except ValidationError as exc:
-                invalid_records.append({
+                html, source, fetched_at = fetch_with_cache(
+                    book_url,
+                    _detail_cache_path(book_url),
+                    session=session,
+                    quiet=True,
+                )
+                if source == "network":
+                    pages_fetched += 1
+                else:
+                    cache_hits += 1
+
+                raw = extract_book_record(html, book_url, source_page, fetched_at)
+                try:
+                    valid_records.append(normalize_and_validate(raw))
+                except ValidationError as exc:
+                    errors.append({
+                        "type": "validation_error",
+                        "product_url": book_url,
+                        "reason": str(exc),
+                        "raw": raw,
+                    })
+            except Exception as exc:
+                failed_pages += 1
+                print(f"ERROR skipping {book_url}: {exc}")
+                errors.append({
+                    "type": "fetch_or_parse_error",
                     "product_url": book_url,
                     "reason": str(exc),
-                    "raw": raw,
                 })
 
     stored_count = save_validated_books(valid_records)
-    save_errors(invalid_records)
-    print(f"valid_records={stored_count} invalid_records={len(invalid_records)}")
+    save_json(errors, ERRORS_OUTPUT_PATH)
+
+    invalid_records = sum(1 for item in errors if item.get("type") == "validation_error")
+    duration_seconds = round(time.perf_counter() - start_perf, 3)
+
+    report = {
+        "start_time": started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "duration_seconds": duration_seconds,
+        "catalogue_pages": pages,
+        "discovered_urls": discovered,
+        "unique_urls": len(unique_books),
+        "pages_fetched": pages_fetched,
+        "cache_hits": cache_hits,
+        "valid_records": stored_count,
+        "invalid_records": invalid_records,
+        "failed_pages": failed_pages,
+    }
+    save_json(report, RUN_REPORT_PATH)
+    print(json.dumps(report, indent=2))
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Polite Books to Scrape pipeline")
+    parser.add_argument(
+        "--fake-url",
+        action="append",
+        default=[],
+        help="Optional broken/fake book URL to test failure survival without hammering the site.",
+    )
+    args = parser.parse_args()
+    run_pipeline(extra_urls=args.fake_url)
 
 
 if __name__ == "__main__":

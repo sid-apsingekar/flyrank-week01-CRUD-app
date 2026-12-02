@@ -1,0 +1,12 @@
+{
+  "start_time": "2026-12-02T18:22:31Z",
+  "duration_seconds": 0.413,
+  "catalogue_pages": 3,
+  "discovered_urls": 60,
+  "unique_urls": 60,
+  "pages_fetched": 0,
+  "cache_hits": 63,
+  "valid_records": 60,
+  "invalid_records": 0,
+  "failed_pages": 0
+}
